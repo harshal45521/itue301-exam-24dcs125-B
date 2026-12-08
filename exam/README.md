@@ -87,9 +87,9 @@ Record 3 `MISS` times (first request, after 60s TTL, or after `PATCH /api/v1/doc
 
 | Run | `X-Cache: MISS` (ms) | `X-Cache: HIT` (ms) |
 | --- | --- | --- |
-| 1 | _record in Postman_ | _record in Postman_ |
-| 2 | _record in Postman_ | _record in Postman_ |
-| 3 | _record in Postman_ | _record in Postman_ |
+| 1 | 10ms | 3ms |
+| 2 | 6ms | 4ms |
+| 3 | _record in Postman_ | 5ms |
 | **Average** | **_avg MISS ms_** | **_avg HIT ms_** |
 
 _Interpretation:_ Cache `HIT` responses are significantly faster than `MISS` responses because `node-cache` serves pre-serialized doctor data directly from in-process RAM instead of round-tripping to MongoDB and executing query/serialization work on each request.
