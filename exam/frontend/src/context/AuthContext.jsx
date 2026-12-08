@@ -32,7 +32,6 @@ export function AuthProvider({ children }) {
     try {
       localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(nextAuth));
     } catch {
-      // Ignore storage quota or availability errors
     }
   };
 
@@ -42,7 +41,6 @@ export function AuthProvider({ children }) {
     try {
       localStorage.removeItem(AUTH_STORAGE_KEY);
     } catch {
-      // Ignore storage availability errors
     }
   };
 

@@ -11,18 +11,14 @@ export const TIME_SLOTS = [
   '12:30',
 ];
 
-/**
- * Computes payable fee: full consultationFee for in-person, 80% rounded to nearest rupee for video.
- */
+
 export function calculatePayableFee(consultationFee, visitType) {
   const baseFee = Number(consultationFee);
   if (!Number.isFinite(baseFee) || baseFee <= 0) return 0;
   return visitType === 'video' ? Math.round(baseFee * 0.8) : Math.round(baseFee);
 }
 
-/**
- * Formats a YYYY-MM-DD string, ISO timestamp, or Date into DD/MM/YYYY.
- */
+
 export function formatDateDDMMYYYY(value) {
   if (!value) return '—';
   if (typeof value === 'string') {
@@ -68,7 +64,9 @@ export async function apiRequest(path, { method = 'GET', token, body } = {}) {
 
   if (!res.ok) {
     const message =
-      payload?.message || payload?.error || `Request failed with status ${res.status}`;
+      Array.isArray(payload?.errors) && payload.errors.length > 0
+        ? payload.errors.join(', ')
+        : payload?.message || payload?.error || `Request failed with status ${res.status}`;
     throw new ApiError(message, res.status);
   }
 
@@ -77,6 +75,20 @@ export async function apiRequest(path, { method = 'GET', token, body } = {}) {
   }
 
   return payload;
+}
+
+export async function registerPatient({ name, email, phone, password }) {
+  return apiRequest('/api/v1/auth/register', {
+    method: 'POST',
+    body: { name, email, phone, password },
+  });
+}
+
+export async function loginUser({ email, password }) {
+  return apiRequest('/api/v1/auth/login', {
+    method: 'POST',
+    body: { email, password },
+  });
 }
 
 export async function fetchDoctors(token) {

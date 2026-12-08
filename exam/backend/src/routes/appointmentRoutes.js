@@ -1,5 +1,6 @@
 import express from 'express';
 import mongoose from 'mongoose';
+import appointmentEvents from '../events/appointmentEvents.js';
 import authGuard from '../middleware/authGuard.js';
 import authorize from '../middleware/authorize.js';
 import validateAppointment from '../middleware/validateAppointment.js';
@@ -90,6 +91,13 @@ router.post(
 
       const populated = await created.populate('doctorId', 'name specialization');
       const data = formatAppointmentResponse(populated);
+
+      appointmentEvents.emit('appointment-booked', {
+        appointmentNo: data.appointmentNo,
+        doctorName: doctor.name,
+        date: data.date,
+        timeSlot: data.timeSlot,
+      });
 
       return res.status(201).json({
         success: true,

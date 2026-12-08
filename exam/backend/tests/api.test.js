@@ -4,6 +4,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { createApp } from '../src/app.js';
+import doctorCache, { DOCTORS_CACHE_KEY } from '../src/cache/doctorCache.js';
 import errorHandler from '../src/middleware/errorHandler.js';
 import Appointment from '../src/models/Appointment.js';
 import Doctor from '../src/models/Doctor.js';
@@ -362,8 +363,10 @@ describe('MediSlot Express API & Middleware Pipeline', () => {
     });
 
     try {
+      doctorCache.del(DOCTORS_CACHE_KEY);
       const docsRes = await fetch(`${baseUrl}/api/v1/doctors`);
       assert.equal(docsRes.status, 200);
+      assert.equal(docsRes.headers.get('x-cache'), 'MISS');
 
       // Patient cannot toggle doctor availability -> 403
       const forbiddenToggle = await fetch(`${baseUrl}/api/v1/doctors/${doctorId}`, {
@@ -670,6 +673,144 @@ describe('MediSlot Express API & Middleware Pipeline', () => {
       assert.equal(savedDate.toISOString(), `${futureDate}T00:00:00.000Z`);
       assert.match(createdBody.appointmentNo, /^MS\d+$/);
     } finally {
+      Doctor.findById = origDoctorFindById;
+      Appointment.findOne = origApptFindOne;
+      Appointment.create = origApptCreate;
+    }
+  });
+
+  it('caches GET /doctors (MISS -> HIT), invalidates on PATCH /doctors/:id, and runs non-blocking 2s reminder after 201', async () => {
+    doctorCache.del(DOCTORS_CACHE_KEY);
+
+    const origDoctorFind = Doctor.find;
+    const origDoctorFindById = Doctor.findById;
+    const origApptFindOne = Appointment.findOne;
+    const origApptCreate = Appointment.create;
+
+    let dbFindCalls = 0;
+    let currentAvailability = true;
+
+    Doctor.find = () => ({
+      sort: async () => {
+        dbFindCalls += 1;
+        return [
+          {
+            _id: doctorId,
+            name: 'Dr. Priya Nair',
+            specialization: 'General Medicine',
+            consultationFee: 500,
+            isAvailable: currentAvailability,
+          },
+        ];
+      },
+    });
+
+    Doctor.findById = async () => ({
+      _id: doctorId,
+      name: 'Dr. Priya Nair',
+      consultationFee: 500,
+      isAvailable: currentAvailability,
+      async save() {
+        currentAvailability = this.isAvailable;
+        return this;
+      },
+    });
+
+    Appointment.findOne = async () => null;
+    Appointment.create = async (data) => ({
+      ...data,
+      _id: appointmentId,
+      async populate() {
+        return {
+          ...data,
+          _id: appointmentId,
+          doctorId: { _id: doctorId, name: 'Dr. Priya Nair', specialization: 'General Medicine' },
+          toJSON() {
+            return {
+              _id: appointmentId,
+              ...data,
+              doctorId: { _id: doctorId, name: 'Dr. Priya Nair', specialization: 'General Medicine' },
+            };
+          },
+        };
+      },
+    });
+
+    const capturedLogs = [];
+    const origLog = console.log;
+    console.log = (msg) => capturedLogs.push(String(msg));
+
+    try {
+      // 1. First GET -> MISS
+      const missRes = await fetch(`${baseUrl}/api/v1/doctors`);
+      assert.equal(missRes.status, 200);
+      assert.equal(missRes.headers.get('x-cache'), 'MISS');
+      assert.equal(dbFindCalls, 1);
+
+      // 2. Second GET -> HIT (no DB call)
+      const hitRes = await fetch(`${baseUrl}/api/v1/doctors`);
+      assert.equal(hitRes.status, 200);
+      assert.equal(hitRes.headers.get('x-cache'), 'HIT');
+      assert.equal(dbFindCalls, 1);
+
+      // 3. Doctor toggles availability -> cache invalidated
+      const toggleRes = await fetch(`${baseUrl}/api/v1/doctors/${doctorId}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${doctorToken}` },
+      });
+      assert.equal(toggleRes.status, 200);
+
+      // 4. Next GET -> MISS with updated availability
+      const afterToggleRes = await fetch(`${baseUrl}/api/v1/doctors`);
+      const afterToggleBody = await afterToggleRes.json();
+      assert.equal(afterToggleRes.status, 200);
+      assert.equal(afterToggleRes.headers.get('x-cache'), 'MISS');
+      assert.equal(dbFindCalls, 2);
+      assert.equal(afterToggleBody.data[0].isAvailable, false);
+
+      // Restore availability for booking test
+      currentAvailability = true;
+
+      // 5. Book appointment -> 201 returns fast, requestLogger logs before [REMINDER] done
+      const futureDate = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+      const startMs = Date.now();
+      const bookRes = await fetch(`${baseUrl}/api/v1/appointments`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${patientToken}`,
+        },
+        body: JSON.stringify({
+          doctorId: doctorId.toString(),
+          date: futureDate,
+          timeSlot: '11:00',
+          visitType: 'video',
+        }),
+      });
+      const responseElapsed = Date.now() - startMs;
+      assert.equal(bookRes.status, 201);
+      assert.ok(responseElapsed < 1000, `Expected fast response, got ${responseElapsed}ms`);
+
+      // Wait for the 2-second async reminder to finish
+      await new Promise((resolve) => setTimeout(resolve, 2150));
+
+      const startIdx = capturedLogs.findIndex((line) => line.startsWith('[REMINDER] start'));
+      const reqLogIdx = capturedLogs.findIndex((line) =>
+        line.startsWith('[POST] [/api/v1/appointments] [201]')
+      );
+      const doneIdx = capturedLogs.findIndex((line) => line.startsWith('[REMINDER] done'));
+
+      assert.ok(startIdx !== -1, 'Expected [REMINDER] start log');
+      assert.ok(reqLogIdx !== -1, 'Expected requestLogger line for POST /api/v1/appointments');
+      assert.ok(doneIdx !== -1, 'Expected [REMINDER] done log');
+      assert.ok(
+        reqLogIdx < doneIdx,
+        `Expected requestLogger (${reqLogIdx}) before [REMINDER] done (${doneIdx})`
+      );
+    } finally {
+      console.log = origLog;
+      doctorCache.del(DOCTORS_CACHE_KEY);
+      Doctor.find = origDoctorFind;
       Doctor.findById = origDoctorFindById;
       Appointment.findOne = origApptFindOne;
       Appointment.create = origApptCreate;

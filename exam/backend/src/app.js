@@ -1,5 +1,6 @@
 import cors from 'cors';
 import express from 'express';
+import { registerReminderListener } from './listeners/reminderListener.js';
 import errorHandler from './middleware/errorHandler.js';
 import notFoundHandler from './middleware/notFoundHandler.js';
 import requestLogger from './middleware/requestLogger.js';
@@ -10,9 +11,12 @@ import doctorRoutes from './routes/doctorRoutes.js';
 export function createApp() {
   const app = express();
 
+  registerReminderListener();
+
   app.use(
     cors({
       origin: process.env.CORS_ORIGIN || '*',
+      exposedHeaders: ['X-Cache'],
     })
   );
   app.use(express.json());
