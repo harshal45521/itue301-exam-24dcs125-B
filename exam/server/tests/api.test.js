@@ -466,10 +466,213 @@ describe('MediSlot Express API & Middleware Pipeline', () => {
       );
       assert.equal(step3.status, 200);
       assert.equal((await step3.json()).data.status, 'completed');
+
+      // Backward or skipped status transition -> 400
+      currentStatus = 'checked-in';
+      const backwardMove = await fetch(
+        `${baseUrl}/api/v1/appointments/${appointmentId}/status`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${doctorToken}`,
+          },
+          body: JSON.stringify({ status: 'booked' }),
+        }
+      );
+      assert.equal(backwardMove.status, 400);
+
+      const skippedMove = await fetch(
+        `${baseUrl}/api/v1/appointments/${appointmentId}/status`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${doctorToken}`,
+          },
+          body: JSON.stringify({ status: 'completed' }),
+        }
+      );
+      assert.equal(skippedMove.status, 400);
+
+      // Cancel when status is not booked -> 400
+      const cancelCheckedIn = await fetch(
+        `${baseUrl}/api/v1/appointments/${appointmentId}/cancel`,
+        {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${patientToken}` },
+        }
+      );
+      assert.equal(cancelCheckedIn.status, 400);
     } finally {
       Doctor.find = origDoctorFind;
       Doctor.findById = origDoctorFindById;
       Appointment.findById = origApptFindById;
+    }
+  });
+
+  it('validates Mongoose schemas, indexes, UTC midnight date normalization, server-computed fee, and error mapping', async () => {
+    // 1. User 10-digit phone validation
+    const invalidUser = new User({
+      name: 'Test',
+      email: 'test@medislot.in',
+      password: 'hashedpassword',
+      phone: '12345',
+    });
+    const userErr = invalidUser.validateSync();
+    assert.ok(userErr.errors.phone);
+
+    // 2. Doctor consultationFee bounds [100, 5000]
+    const lowFeeDoc = new Doctor({
+      name: 'Dr. Low',
+      specialization: 'General',
+      consultationFee: 50,
+    });
+    assert.ok(lowFeeDoc.validateSync().errors.consultationFee);
+
+    const highFeeDoc = new Doctor({
+      name: 'Dr. High',
+      specialization: 'Surgery',
+      consultationFee: 6000,
+    });
+    assert.ok(highFeeDoc.validateSync().errors.consultationFee);
+
+    // 3. Appointment compound indexes
+    const indexes = Appointment.schema.indexes();
+    assert.ok(
+      indexes.some(
+        ([fields]) =>
+          fields.doctorId === 1 && fields.date === 1 && fields.timeSlot === 1
+      )
+    );
+    assert.ok(
+      indexes.some(([fields]) => fields.patientId === 1 && fields.date === -1)
+    );
+
+    // 4. Error handler maps ValidationError (400 + list), 11000 (409), CastError (400)
+    const makeMockRes = () => {
+      const out = { statusCode: null, body: null };
+      return {
+        out,
+        res: {
+          status(code) {
+            out.statusCode = code;
+            return this;
+          },
+          json(payload) {
+            out.body = payload;
+            return this;
+          },
+        },
+      };
+    };
+
+    const valRes = makeMockRes();
+    errorHandler(userErr, {}, valRes.res, () => {});
+    assert.equal(valRes.out.statusCode, 400);
+    assert.ok(Array.isArray(valRes.out.body.errors));
+    assert.ok(valRes.out.body.errors.length >= 1);
+
+    const dupRes = makeMockRes();
+    errorHandler(
+      { code: 11000, keyPattern: { email: 1 } },
+      {},
+      dupRes.res,
+      () => {}
+    );
+    assert.equal(dupRes.out.statusCode, 409);
+
+    const castRes = makeMockRes();
+    errorHandler(
+      { name: 'CastError', path: 'id', value: 'bad-id' },
+      {},
+      castRes.res,
+      () => {}
+    );
+    assert.equal(castRes.out.statusCode, 400);
+
+    // 5. POST /appointments returns 400 if doctor missing/unavailable & ignores client fee
+    const origDoctorFindById = Doctor.findById;
+    const origApptFindOne = Appointment.findOne;
+    const origApptCreate = Appointment.create;
+
+    const futureDate = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+
+    try {
+      Doctor.findById = async () => null;
+      const missingDocRes = await fetch(`${baseUrl}/api/v1/appointments`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${patientToken}`,
+        },
+        body: JSON.stringify({
+          doctorId: doctorId.toString(),
+          date: futureDate,
+          timeSlot: '10:00',
+          visitType: 'video',
+          fee: 1,
+        }),
+      });
+      assert.equal(missingDocRes.status, 400);
+
+      Doctor.findById = async () => ({
+        _id: doctorId,
+        name: 'Dr. Priya Nair',
+        consultationFee: 500,
+        isAvailable: true,
+      });
+      Appointment.findOne = async () => null;
+      let savedDate;
+      let savedFee;
+      Appointment.create = async (data) => {
+        savedDate = data.date;
+        savedFee = data.fee;
+        return {
+          ...data,
+          _id: appointmentId,
+          async populate() {
+            return {
+              ...data,
+              _id: appointmentId,
+              doctorId: { _id: doctorId, name: 'Dr. Priya Nair', specialization: 'General Medicine' },
+              toJSON() {
+                return {
+                  _id: appointmentId,
+                  ...data,
+                  doctorId: { _id: doctorId, name: 'Dr. Priya Nair', specialization: 'General Medicine' },
+                };
+              },
+            };
+          },
+        };
+      };
+
+      const createdRes = await fetch(`${baseUrl}/api/v1/appointments`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${patientToken}`,
+        },
+        body: JSON.stringify({
+          doctorId: doctorId.toString(),
+          date: futureDate,
+          timeSlot: '10:00',
+          visitType: 'video',
+          fee: 1,
+        }),
+      });
+      const createdBody = await createdRes.json();
+      assert.equal(createdRes.status, 201);
+      assert.equal(savedFee, 400);
+      assert.equal(createdBody.data.fee, 400);
+      assert.ok(savedDate instanceof Date);
+      assert.equal(savedDate.toISOString(), `${futureDate}T00:00:00.000Z`);
+      assert.match(createdBody.appointmentNo, /^MS\d+$/);
+    } finally {
+      Doctor.findById = origDoctorFindById;
+      Appointment.findOne = origApptFindOne;
+      Appointment.create = origApptCreate;
     }
   });
 });
