@@ -1,0 +1,475 @@
+import assert from 'node:assert/strict';
+import { after, before, describe, it } from 'node:test';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
+import { createApp } from '../src/app.js';
+import errorHandler from '../src/middleware/errorHandler.js';
+import Appointment from '../src/models/Appointment.js';
+import Doctor from '../src/models/Doctor.js';
+import User from '../src/models/User.js';
+
+const JWT_SECRET = 'medislot-dev-secret-change-in-production';
+process.env.JWT_SECRET = JWT_SECRET;
+
+function makeId() {
+  return new mongoose.Types.ObjectId();
+}
+
+describe('MediSlot Express API & Middleware Pipeline', () => {
+  let server;
+  let baseUrl;
+
+  const patientId = makeId();
+  const otherPatientId = makeId();
+  const doctorUserId = makeId();
+  const doctorId = makeId();
+  const appointmentId = makeId();
+
+  let patientToken;
+  let otherPatientToken;
+  let doctorToken;
+
+  before(async () => {
+    patientToken = jwt.sign({ id: patientId.toString(), role: 'patient' }, JWT_SECRET, {
+      expiresIn: '1h',
+    });
+    otherPatientToken = jwt.sign(
+      { id: otherPatientId.toString(), role: 'patient' },
+      JWT_SECRET,
+      { expiresIn: '1h' }
+    );
+    doctorToken = jwt.sign({ id: doctorUserId.toString(), role: 'doctor' }, JWT_SECRET, {
+      expiresIn: '1h',
+    });
+
+    const app = createApp();
+    app.get('/api/v1/test-boom', (_req, _res, next) => {
+      next(new Error('Simulated failure with sensitive details'));
+    });
+    // Ensure errorHandler stays last even with test route by mounting a small wrapper app:
+    const testApp = createApp();
+    // Override with an express app containing boom before errorHandler? We can test errorHandler directly too.
+
+    await new Promise((resolve) => {
+      server = app.listen(0, () => {
+        const { port } = server.address();
+        baseUrl = `http://127.0.0.1:${port}`;
+        resolve();
+      });
+    });
+    void testApp;
+  });
+
+  after(async () => {
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('logs [METHOD] [PATH] [STATUS] [RESPONSE-TIME ms] via requestLogger and returns 404 JSON on unknown routes', async () => {
+    const logs = [];
+    const origLog = console.log;
+    console.log = (msg) => logs.push(msg);
+
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/unknown-route`);
+      const body = await res.json();
+
+      assert.equal(res.status, 404);
+      assert.equal(body.success, false);
+      assert.equal(body.stack, undefined);
+      assert.match(logs[0], /^\[GET\] \[\/api\/v1\/unknown-route\] \[404\] \[\d+\.\d+ ms\]$/);
+    } finally {
+      console.log = origLog;
+    }
+  });
+
+  it('returns structured 500 JSON without stack trace from errorHandler', () => {
+    let statusSent;
+    let jsonSent;
+    const mockRes = {
+      status(code) {
+        statusSent = code;
+        return this;
+      },
+      json(payload) {
+        jsonSent = payload;
+        return this;
+      },
+    };
+
+    errorHandler(new Error('Database crashed'), {}, mockRes, () => {});
+    assert.equal(statusSent, 500);
+    assert.deepEqual(jsonSent, {
+      success: false,
+      message: 'Internal server error',
+    });
+    assert.equal(jsonSent.stack, undefined);
+  });
+
+  it('registers a patient forcing role=patient and never returns password hash, and returns 409 on duplicate email', async () => {
+    const origFindOne = User.findOne;
+    const origCreate = User.create;
+    let createdPayload;
+
+    User.findOne = async ({ email }) => (email === 'dup@medislot.in' ? { _id: makeId() } : null);
+    User.create = async (data) => {
+      createdPayload = data;
+      return {
+        _id: patientId,
+        ...data,
+      };
+    };
+
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Ananya',
+          email: 'ananya@medislot.in',
+          password: 'password123',
+          phone: '9876543210',
+          role: 'admin',
+        }),
+      });
+      const body = await res.json();
+
+      assert.equal(res.status, 201);
+      assert.equal(createdPayload.role, 'patient');
+      assert.notEqual(createdPayload.password, 'password123');
+      assert.equal(body.user.role, 'patient');
+      assert.equal(body.user.password, undefined);
+
+      const dupRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Dup',
+          email: 'dup@medislot.in',
+          password: 'password123',
+          phone: '9876543210',
+        }),
+      });
+      assert.equal(dupRes.status, 409);
+    } finally {
+      User.findOne = origFindOne;
+      User.create = origCreate;
+    }
+  });
+
+  it('logs in user, verifies bcrypt hash, issues 1h JWT with id and role, and omits password hash', async () => {
+    const origFindOne = User.findOne;
+    const passwordHash = await bcrypt.hash('secret123', 10);
+
+    User.findOne = () => ({
+      select: async () => ({
+        _id: patientId,
+        name: 'Ananya',
+        email: 'ananya@medislot.in',
+        phone: '9876543210',
+        role: 'patient',
+        password: passwordHash,
+      }),
+    });
+
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'ananya@medislot.in', password: 'secret123' }),
+      });
+      const body = await res.json();
+
+      assert.equal(res.status, 200);
+      assert.ok(body.token);
+      assert.equal(body.user.password, undefined);
+
+      const decoded = jwt.verify(body.token, JWT_SECRET);
+      assert.equal(decoded.id, patientId.toString());
+      assert.equal(decoded.role, 'patient');
+      assert.ok(decoded.exp - decoded.iat === 3600);
+    } finally {
+      User.findOne = origFindOne;
+    }
+  });
+
+  it('authGuard returns 401 for missing, invalid, and expired tokens', async () => {
+    const missingRes = await fetch(`${baseUrl}/api/v1/appointments/my`);
+    assert.equal(missingRes.status, 401);
+
+    const invalidRes = await fetch(`${baseUrl}/api/v1/appointments/my`, {
+      headers: { Authorization: 'Bearer not.a.jwt' },
+    });
+    assert.equal(invalidRes.status, 401);
+
+    const expiredToken = jwt.sign(
+      { id: patientId.toString(), role: 'patient' },
+      JWT_SECRET,
+      { expiresIn: -10 }
+    );
+    const expiredRes = await fetch(`${baseUrl}/api/v1/appointments/my`, {
+      headers: { Authorization: `Bearer ${expiredToken}` },
+    });
+    assert.equal(expiredRes.status, 401);
+  });
+
+  it('validateAppointment returns 400 before any DB call for invalid inputs', async () => {
+    const origDoctorFindById = Doctor.findById;
+    let dbCalled = false;
+    Doctor.findById = async () => {
+      dbCalled = true;
+      return null;
+    };
+
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/appointments`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${patientToken}`,
+        },
+        body: JSON.stringify({
+          doctorId: 'not-an-object-id',
+          date: '2020-01-01',
+          timeSlot: '09:00',
+          visitType: 'video',
+        }),
+      });
+      assert.equal(res.status, 400);
+      assert.equal(dbCalled, false);
+    } finally {
+      Doctor.findById = origDoctorFindById;
+    }
+  });
+
+  it('books appointment (201 with 80% rounded video fee) and returns 409 on slot conflict', async () => {
+    const origDoctorFindById = Doctor.findById;
+    const origApptFindOne = Appointment.findOne;
+    const origApptCreate = Appointment.create;
+
+    Doctor.findById = async () => ({
+      _id: doctorId,
+      name: 'Dr. Priya Nair',
+      consultationFee: 500,
+      isAvailable: true,
+    });
+
+    let callCount = 0;
+    Appointment.findOne = async () => {
+      callCount += 1;
+      return callCount === 1 ? null : { _id: appointmentId };
+    };
+    Appointment.create = async (data) => ({
+      ...data,
+      _id: appointmentId,
+      toJSON() {
+        return { _id: appointmentId, ...data };
+      },
+      async populate() {
+        return {
+          ...data,
+          _id: appointmentId,
+          doctorId: { _id: doctorId, name: 'Dr. Priya Nair', consultationFee: 500 },
+          toJSON() {
+            return {
+              _id: appointmentId,
+              ...data,
+              doctorId: { _id: doctorId, name: 'Dr. Priya Nair', consultationFee: 500 },
+            };
+          },
+        };
+      },
+    });
+
+    const futureDate = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+
+    try {
+      const okRes = await fetch(`${baseUrl}/api/v1/appointments`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${patientToken}`,
+        },
+        body: JSON.stringify({
+          doctorId: doctorId.toString(),
+          date: futureDate,
+          timeSlot: '09:00',
+          visitType: 'video',
+        }),
+      });
+      const okBody = await okRes.json();
+      assert.equal(okRes.status, 201);
+      assert.equal(okBody.data.fee, 400);
+
+      const conflictRes = await fetch(`${baseUrl}/api/v1/appointments`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${patientToken}`,
+        },
+        body: JSON.stringify({
+          doctorId: doctorId.toString(),
+          date: futureDate,
+          timeSlot: '09:00',
+          visitType: 'video',
+        }),
+      });
+      assert.equal(conflictRes.status, 409);
+    } finally {
+      Doctor.findById = origDoctorFindById;
+      Appointment.findOne = origApptFindOne;
+      Appointment.create = origApptCreate;
+    }
+  });
+
+  it('enforces role authorization and owner-only cancellation (403 vs 200)', async () => {
+    const origDoctorFind = Doctor.find;
+    const origDoctorFindById = Doctor.findById;
+    const origApptFindById = Appointment.findById;
+
+    Doctor.find = () => ({
+      sort: async () => [{ _id: doctorId, name: 'Dr. Priya Nair', consultationFee: 500, isAvailable: true }],
+    });
+    Doctor.findById = async () => ({
+      _id: doctorId,
+      name: 'Dr. Priya Nair',
+      isAvailable: true,
+      async save() {
+        return this;
+      },
+    });
+    Appointment.findById = async () => ({
+      _id: appointmentId,
+      appointmentNo: 'MS-1001',
+      patientId,
+      status: 'booked',
+      async save() {
+        return this;
+      },
+      async populate() {
+        return this;
+      },
+      toJSON() {
+        return {
+          _id: appointmentId,
+          appointmentNo: 'MS-1001',
+          patientId,
+          status: this.status,
+        };
+      },
+    });
+
+    try {
+      const docsRes = await fetch(`${baseUrl}/api/v1/doctors`);
+      assert.equal(docsRes.status, 200);
+
+      // Patient cannot toggle doctor availability -> 403
+      const forbiddenToggle = await fetch(`${baseUrl}/api/v1/doctors/${doctorId}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${patientToken}` },
+      });
+      assert.equal(forbiddenToggle.status, 403);
+
+      // Doctor can toggle availability -> 200
+      const doctorToggle = await fetch(`${baseUrl}/api/v1/doctors/${doctorId}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${doctorToken}` },
+      });
+      const toggleBody = await doctorToggle.json();
+      assert.equal(doctorToggle.status, 200);
+      assert.equal(toggleBody.data.isAvailable, false);
+
+      // Non-owner cannot cancel -> 403
+      const nonOwnerCancel = await fetch(
+        `${baseUrl}/api/v1/appointments/${appointmentId}/cancel`,
+        {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${otherPatientToken}` },
+        }
+      );
+      assert.equal(nonOwnerCancel.status, 403);
+
+      // Owner can cancel -> 200
+      const ownerCancel = await fetch(
+        `${baseUrl}/api/v1/appointments/${appointmentId}/cancel`,
+        {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${patientToken}` },
+        }
+      );
+      const cancelBody = await ownerCancel.json();
+      assert.equal(ownerCancel.status, 200);
+      assert.equal(cancelBody.data.status, 'cancelled');
+
+      // Patient cannot advance consultation status -> 403
+      const patientStatusRes = await fetch(
+        `${baseUrl}/api/v1/appointments/${appointmentId}/status`,
+        {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${patientToken}` },
+        }
+      );
+      assert.equal(patientStatusRes.status, 403);
+
+      // Doctor advances consultation status -> 200
+      let currentStatus = 'booked';
+      Appointment.findById = async () => ({
+        _id: appointmentId,
+        appointmentNo: 'MS-1001',
+        patientId,
+        status: currentStatus,
+        async save() {
+          currentStatus = this.status;
+          return this;
+        },
+        async populate() {
+          return this;
+        },
+        toJSON() {
+          return {
+            _id: appointmentId,
+            appointmentNo: 'MS-1001',
+            patientId,
+            status: this.status,
+          };
+        },
+      });
+
+      const step1 = await fetch(
+        `${baseUrl}/api/v1/appointments/${appointmentId}/status`,
+        {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${doctorToken}` },
+        }
+      );
+      assert.equal(step1.status, 200);
+      assert.equal((await step1.json()).data.status, 'checked-in');
+
+      const step2 = await fetch(
+        `${baseUrl}/api/v1/appointments/${appointmentId}/status`,
+        {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${doctorToken}` },
+        }
+      );
+      assert.equal(step2.status, 200);
+      assert.equal((await step2.json()).data.status, 'in-consultation');
+
+      const step3 = await fetch(
+        `${baseUrl}/api/v1/appointments/${appointmentId}/status`,
+        {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${doctorToken}` },
+        }
+      );
+      assert.equal(step3.status, 200);
+      assert.equal((await step3.json()).data.status, 'completed');
+    } finally {
+      Doctor.find = origDoctorFind;
+      Doctor.findById = origDoctorFindById;
+      Appointment.findById = origApptFindById;
+    }
+  });
+});
